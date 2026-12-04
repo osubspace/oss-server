@@ -7,6 +7,10 @@
 //! What it does for zones:
 //! - logins: checks passwords; unknown names get "new user" (the client then
 //!   asks to register) unless registration is automatic or closed;
+//! - registration forms: an account with no form on file is let in with
+//!   the answer that asks its client for one (login result 6, as SSBilling2
+//!   answers), and the form that comes back is stored (see [`db`]) unless
+//!   [`BillerConfig::registration_form`] is off;
 //! - chat channels: `?chat=a,b,c` sets up to ten channels, `;n;text` talks on
 //!   one, across every connected zone; `?chat` lists who is on them;
 //! - remote private messages (`:name:text`) and squad messages (`:#squad:text`)
@@ -110,6 +114,11 @@ pub struct BillerConfig {
     pub password: Option<String>,
     /// New-account policy.
     pub registration: Registration,
+    /// Ask for the registration form at each login of an account that has
+    /// none on file, as SSBilling2 does (on by default). Off, logins are
+    /// answered plainly and no form is asked for; a form a client sends
+    /// anyway is still stored.
+    pub registration_form: bool,
     /// Identity data sent to zones after they connect.
     pub identity: Vec<u8>,
 }
@@ -119,10 +128,19 @@ impl Default for BillerConfig {
         Self {
             password: None,
             registration: Registration::Ask,
+            registration_form: true,
             identity: b"oss-biller".to_vec(),
         }
     }
 }
+
+/// The login result that lets a player in and asks the client for its
+/// registration form: 6, as ASSS 1.4.4 (`B2S_LOGIN_ASKDEMOGRAPHICS` in
+/// `packets/billing.h`) and SSBilling2 (`PRMEANING_REGFORM`) number it, and
+/// the only one an ASSS zone asks the client on. `login_result` carries
+/// Subspace Server .NET's names, which call 6 `DEMO`; a .NET zone asks on
+/// it too.
+pub const ASK_FOR_FORM: u8 = login_result::DEMO;
 
 /// Most `?chat` channels a player can be on.
 pub const MAX_CHANNELS: usize = 10;
@@ -449,7 +467,7 @@ impl Biller {
                 data,
             } => {
                 if let Some(o) = self.online(addr, connection_id) {
-                    let _ = self.store.set_demographics(o.user_id, &data);
+                    self.registration_form(&o, &data);
                 }
             }
             ServerToBiller::UserCommand {
@@ -466,6 +484,31 @@ impl Biller {
             }
             other => {
                 tracing::debug!(target: "biller", %addr, "ignored packet {other:?}");
+            }
+        }
+    }
+
+    /// Stores a registration form. The log names the account, never what
+    /// the form says.
+    fn registration_form(&self, o: &Online, data: &[u8]) {
+        let (name, id) = (&o.name, o.user_id);
+        match self.store.add_registration(id, data, unix_now()) {
+            Ok(db::Filed::Stored) => {
+                tracing::info!(target: "biller", "registration form stored for {name} ({id})");
+            }
+            Ok(db::Filed::AlreadyOnFile) => tracing::info!(
+                target: "biller",
+                "a further registration form from {name} ({id}) was not stored: \
+                 the first one stays on file"
+            ),
+            Ok(db::Filed::Unreadable) => tracing::warn!(
+                target: "biller",
+                "a registration form from {name} ({id}) was {} bytes, longer than \
+                 any client sends; not stored",
+                data.len()
+            ),
+            Err(e) => {
+                tracing::warn!(target: "biller", "storing a registration form failed: {e}");
             }
         }
     }
@@ -616,8 +659,13 @@ impl Biller {
                 },
             );
         }
+        // SSBilling2 asks for the form at every login while the account has
+        // none on file, a new account's first login included. A lookup that
+        // fails does not ask: the player is let in either way.
+        let ask =
+            self.cfg.registration_form && !self.store.has_registration(user.id).unwrap_or(true);
         let pkt = BillerToServer::UserLogin(BillerLogin {
-            result: login_result::OK,
+            result: if ask { ASK_FOR_FORM } else { login_result::OK },
             connection_id: cid,
             name: fixed(&user.name),
             squad: fixed(&user.squad),

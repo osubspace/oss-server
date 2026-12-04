@@ -1064,6 +1064,21 @@ fn player_for(zone: &Zone, connection_id: u32) -> Option<PlayerId> {
     zone.players.get(id).map(|_| id)
 }
 
+/// Whether a biller's login answer lets the player in *and* asks the client
+/// for its registration form (C2S `0x17`, passed on as S2B `0x0D`).
+///
+/// Answer 6 does. ASSS 1.4.4 names it `B2S_LOGIN_ASKDEMOGRAPHICS = 6` in
+/// `packets/billing.h` and sets the login reply's form byte only for it
+/// (`core/billing_ssc.c`), and SSBilling2 sends 6 (`PRMEANING_REGFORM`) to a
+/// new account and to every account with no form on file. Subspace Server
+/// .NET names 6 and 8 the other way round and asks for the form on both, so
+/// 8 asks too: a biller written to either table is answered. The constants
+/// in [`login_result`] carry the .NET names, which is why 6 is
+/// [`login_result::DEMO`] there.
+pub fn asks_for_registration_form(result: u8) -> bool {
+    matches!(result, login_result::DEMO | login_result::ASK_DEMOGRAPHICS)
+}
+
 fn process_user_login(zone: &mut Zone, data: &[u8], pkt: BillerLogin) {
     if data.len() < 178 {
         tracing::warn!(target: "billing_ssc", len = data.len(), "invalid login packet");
@@ -1081,6 +1096,7 @@ fn process_user_login(zone: &mut Zone, data: &[u8], pkt: BillerLogin) {
         pkt.result,
         login_result::OK | login_result::DEMO | login_result::ASK_DEMOGRAPHICS
     );
+    let ask_for_form = asks_for_registration_form(pkt.result);
     tracing::debug!(
         target: "billing_ssc",
         pid = p.0,
@@ -1103,7 +1119,7 @@ fn process_user_login(zone: &mut Zone, data: &[u8], pkt: BillerLogin) {
         let name = latin1(pkt.name.as_bytes());
         let ad = AuthData {
             code: auth_code::OK,
-            demo_data: pkt.result == login_result::ASK_DEMOGRAPHICS,
+            demo_data: ask_for_form,
             authenticated: true,
             send_name: name.chars().take(19).collect(),
             name,

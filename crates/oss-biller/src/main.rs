@@ -30,6 +30,14 @@ enum Reg {
     Closed,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum Form {
+    /// Ask for the form while an account has none on file.
+    Ask,
+    /// Never ask; a form sent anyway is still stored.
+    Off,
+}
+
 #[derive(Parser)]
 #[command(
     version,
@@ -55,6 +63,15 @@ struct Args {
     /// What to do with names that have no account.
     #[arg(long, value_enum, default_value = "ask")]
     registration: Reg,
+    /// Whether to ask an account with no registration form on file for one
+    /// when it logs in (e-mail, real name, city, state or country, age,
+    /// sex, and where the player connects from).
+    #[arg(long, value_enum, default_value = "ask")]
+    registration_form: Form,
+    /// Print an account, with its registration form, and exit. The form is
+    /// personal data: it is printed here and nowhere else.
+    #[arg(long, value_name = "NAME")]
+    show: Option<String>,
     /// Ban an account and exit.
     #[arg(long, value_name = "NAME")]
     ban: Option<String>,
@@ -114,6 +131,102 @@ fn password_from(
     zone_password(&bytes).map(|p| Some((p, source)))
 }
 
+/// A Unix time as `YYYY-MM-DD hh:mm:ss UTC`.
+fn date(t: i64) -> String {
+    let [y, mo, d, h, mi, s] = oss_biller::db::civil(t);
+    format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02} UTC")
+}
+
+/// What `--show` prints for the account `name`, or `None` if there is none.
+fn show(store: &Store, name: &str) -> Result<Option<String>, String> {
+    use std::fmt::Write as _;
+    let Some(u) = store.user(name).map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    let form = store.registration(u.id).map_err(|e| e.to_string())?;
+    let given = |s: &str| {
+        if s.is_empty() {
+            "(not given)".to_owned()
+        } else {
+            s.to_owned()
+        }
+    };
+    let mut out = String::new();
+    let _ = writeln!(out, "Account:        {} (id {})", u.name, u.id);
+    let _ = writeln!(out, "Created:        {}", date(u.created));
+    let _ = writeln!(out, "Time played:    {} seconds", u.seconds);
+    let _ = writeln!(out, "Squad:          {}", given(&u.squad));
+    let _ = writeln!(
+        out,
+        "Banned:         {}",
+        if u.banned { "yes" } else { "no" }
+    );
+    let Some(f) = form else {
+        let _ = writeln!(
+            out,
+            "Registration:   none on file (asked for at the next login, unless \
+             --registration-form off)"
+        );
+        return Ok(Some(out));
+    };
+    let received = f.received.map_or_else(
+        || "at an unknown time (moved from an older database)".to_owned(),
+        date,
+    );
+    let sex = match f.sex {
+        b'M' => "male".to_owned(),
+        b'F' => "female".to_owned(),
+        0 => "(not given)".to_owned(),
+        other => format!("(byte {other})"),
+    };
+    let from: Vec<&str> = [
+        (f.from_home, "home"),
+        (f.from_work, "work"),
+        (f.from_school, "school"),
+    ]
+    .iter()
+    .filter(|(on, _)| *on)
+    .map(|(_, w)| *w)
+    .collect();
+    let _ = writeln!(out, "Registration:   received {received}");
+    let _ = writeln!(out, "  E-mail:         {}", given(&f.email));
+    let _ = writeln!(out, "  Real name:      {}", given(&f.real_name));
+    let _ = writeln!(out, "  City:           {}", given(&f.city));
+    let _ = writeln!(out, "  State/Country:  {}", given(&f.state));
+    let age = if f.age == 0 {
+        "(not given)".to_owned()
+    } else {
+        f.age.to_string()
+    };
+    let _ = writeln!(out, "  Age:            {age}");
+    let _ = writeln!(out, "  Sex:            {sex}");
+    let from = if from.is_empty() {
+        "(not given)".to_owned()
+    } else {
+        from.join(", ")
+    };
+    let _ = writeln!(out, "  Connects from:  {from}");
+    let processor = if f.processor == 0 {
+        "(not given)".to_owned()
+    } else {
+        f.processor.to_string()
+    };
+    let _ = writeln!(out, "  Processor:      {processor}");
+    let _ = writeln!(out, "  Windows owner:  {}", given(&f.win_owner));
+    let _ = writeln!(out, "  Windows org:    {}", given(&f.win_org));
+    let hardware: Vec<&String> = f.hardware.iter().filter(|h| !h.is_empty()).collect();
+    let _ = writeln!(
+        out,
+        "  Hardware:       {} of {} strings given",
+        hardware.len(),
+        oss_biller::db::HARDWARE_STRINGS
+    );
+    for h in hardware {
+        let _ = writeln!(out, "    {h}");
+    }
+    Ok(Some(out))
+}
+
 fn main() -> std::process::ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -129,6 +242,22 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     };
+    if let Some(name) = &args.show {
+        return match show(&store, name) {
+            Ok(Some(text)) => {
+                print!("{text}");
+                std::process::ExitCode::SUCCESS
+            }
+            Ok(None) => {
+                eprintln!("no account named {name}");
+                std::process::ExitCode::FAILURE
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
     if let Some((name, banned)) = args
         .ban
         .as_ref()
@@ -178,6 +307,7 @@ fn main() -> std::process::ExitCode {
             Reg::Auto => Registration::Auto,
             Reg::Closed => Registration::Closed,
         },
+        registration_form: matches!(args.registration_form, Form::Ask),
         ..BillerConfig::default()
     };
     let socket = match std::net::UdpSocket::bind(args.bind) {
@@ -223,6 +353,50 @@ mod tests {
     impl Drop for TempFile {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// `--show` with no form on file, then with an invented one.
+    #[test]
+    fn show_prints_the_account_and_its_form() {
+        use oss_proto::Packet;
+        use oss_proto::wire::FixedStr;
+        let s = Store::in_memory().expect("db");
+        let u = s.create_user("Former", "pw", 86_400).expect("create");
+        assert_eq!(show(&s, "nobody"), Ok(None));
+        let text = show(&s, "former").expect("show").expect("account");
+        assert!(text.contains("Account:        Former (id "), "{text}");
+        assert!(
+            text.contains("Created:        1970-01-02 00:00:00 UTC"),
+            "{text}"
+        );
+        assert!(text.contains("Registration:   none on file"), "{text}");
+
+        let mut packet = Vec::new();
+        oss_proto::c2s::Registration {
+            email: FixedStr::new(b"pilot@example.invalid"),
+            real_name: FixedStr::new(b"Invented Person"),
+            sex: 0,
+            age: 0,
+            from_work: 1,
+            from_school: 1,
+            ..Default::default()
+        }
+        .encode(&mut packet);
+        s.add_registration(u.id, &packet[1..], 0).expect("store");
+        let text = show(&s, "Former").expect("show").expect("account");
+        for line in [
+            "Registration:   received 1970-01-01 00:00:00 UTC",
+            "  E-mail:         pilot@example.invalid",
+            "  Real name:      Invented Person",
+            "  City:           (not given)",
+            "  Age:            (not given)",
+            "  Sex:            (not given)",
+            "  Connects from:  work, school",
+            "  Processor:      (not given)",
+            "  Hardware:       0 of 13 strings given",
+        ] {
+            assert!(text.lines().any(|l| l == line), "{line:?} in\n{text}");
         }
     }
 

@@ -176,10 +176,21 @@ impl H {
     }
 
     fn login_code(&mut self, p: PlayerId) -> Option<u8> {
+        self.login_reply(p).map(|r| r.code)
+    }
+
+    fn login_reply(&mut self, p: PlayerId) -> Option<LoginResponse> {
         self.take(p)
             .iter()
             .find(|d| d[0] == s2c::kind::LOGIN_RESPONSE)
-            .map(|d| LoginResponse::decode(d).expect("login response").code)
+            .map(|d| LoginResponse::decode(d).expect("login response"))
+    }
+
+    /// The player sends a registration form (C2S `0x17`).
+    fn send_form(&mut self, p: PlayerId, form: &c2s::Registration) {
+        let mut buf = Vec::new();
+        form.encode(&mut buf);
+        self.send(p, &buf);
     }
 
     fn enter(&mut self, p: PlayerId) {
@@ -1172,4 +1183,201 @@ fn a_31_byte_billing_password_logs_in_to_oss_biller() {
         });
         biller.stop();
     }
+}
+
+// ---- the registration form ------------------------------------------------------
+
+/// A filled-in registration form. Every value is invented.
+fn invented_form() -> c2s::Registration {
+    c2s::Registration {
+        real_name: FixedStr::new(b"Invented Person"),
+        email: FixedStr::new(b"pilot@example.invalid"),
+        city: FixedStr::new(b"Testtown"),
+        state: FixedStr::new(b"Nowhereshire"),
+        sex: b'F',
+        age: 33,
+        from_home: 1,
+        from_work: 0,
+        from_school: 1,
+        ..c2s::Registration::default()
+    }
+}
+
+/// The registration forms the zone has passed on to the biller since
+/// [`sent`] was last called.
+fn forms_sent(s: &Arc<Mutex<Script>>) -> Vec<Vec<u8>> {
+    sent(s)
+        .iter()
+        .filter_map(|d| match ServerToBiller::decode(d) {
+            Ok(ServerToBiller::UserDemographics { data, .. }) => Some(data),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The biller's login answers that make the zone ask the client for its
+/// registration form, by the form byte in the login reply: 6, ASSS's and
+/// SSBilling2's number for it, and 8, which Subspace Server .NET asks on as
+/// well. Every one of them lets the player in. The form that comes back is
+/// passed on to the biller once.
+#[test]
+fn the_zone_asks_for_the_form_when_the_biller_answers_6_or_8() {
+    for (result, asks) in [(login_result::OK, false), (6, true), (8, true)] {
+        let (mut h, s) = scripted();
+        h.tick(10);
+        push(&s, LinkEvent::Connected);
+        h.tick(1);
+        push(&s, LinkEvent::Packet(vec![0x33, b'i', b'd']));
+        h.tick(1);
+        sent(&s);
+        let p = h.start_login("Former", "pw", false);
+        h.tick(1);
+        let reply = BillerToServer::UserLogin(BillerLogin {
+            result,
+            connection_id: login_cid(&s),
+            name: FixedStr::new(b"Former"),
+            user_id: 77,
+            score: Some(PlayerScore::default()),
+            ..BillerLogin::default()
+        });
+        push(&s, LinkEvent::Packet(reply.to_bytes()));
+        h.tick(10);
+        let r = h.login_reply(p).expect("login reply");
+        assert_eq!(r.code, 0, "result {result} lets the player in");
+        assert_eq!(r.demo_data != 0, asks, "result {result}");
+        assert_eq!(
+            oss_server::modules::billing_ssc::asks_for_registration_form(result),
+            asks
+        );
+
+        let form = invented_form();
+        h.send_form(p, &form);
+        h.send_form(p, &form);
+        h.tick(2);
+        let mut whole = Vec::new();
+        form.encode(&mut whole);
+        assert_eq!(forms_sent(&s), vec![whole[1..].to_vec()], "result {result}");
+    }
+}
+
+/// A database file in the temporary directory, removed with its WAL files
+/// when dropped.
+struct TempDb(std::path::PathBuf);
+
+impl TempDb {
+    fn new(tag: &str) -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        Self(std::env::temp_dir().join(format!(
+            "oss-server-billing-{tag}-{}-{nanos}.db",
+            std::process::id()
+        )))
+    }
+}
+
+impl Drop for TempDb {
+    fn drop(&mut self) {
+        for suffix in ["", "-wal", "-shm"] {
+            let mut p = self.0.clone().into_os_string();
+            p.push(suffix);
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// End to end through `oss-biller`: a name created at the zone is asked for
+/// its registration form, the form is stored with every field, and the next
+/// login is not asked again. An account made before has no form on file, so
+/// it is asked too, at its next login, as SSBilling2 asks.
+#[test]
+fn a_new_account_is_asked_for_its_form_and_oss_biller_stores_it() {
+    use oss_biller::{Biller, BillerConfig, BillerHandle, Registration, Store};
+    let file = TempDb::new("regform");
+    let older = Store::open(&file.0)
+        .expect("db")
+        .create_user("Earlier", "epw", 0)
+        .expect("account made before");
+    let biller = BillerHandle::spawn(
+        ([127, 0, 0, 1], 0).into(),
+        Biller::new(
+            Store::open(&file.0).expect("db"),
+            BillerConfig {
+                password: Some("secret".into()),
+                registration: Registration::Ask,
+                ..BillerConfig::default()
+            },
+        ),
+    )
+    .expect("biller");
+    let mut z = e2e_zone(biller.addr(), 1);
+    wait(&mut [&mut z], |hs| {
+        oss_server::modules::billing_ssc::link_state(&hs[0].zone) == LinkState::LoggedIn
+    });
+
+    let reply = |z: &mut H, p: PlayerId| {
+        let mut r = None;
+        wait(&mut [z], |hs| {
+            r = hs[0].login_reply(p);
+            r.is_some()
+        });
+        r.expect("login reply")
+    };
+
+    // The new name is offered, created, let in and asked for the form.
+    let p = z.start_login("Newcomer", "npw", false);
+    assert_eq!(
+        reply(&mut z, p).code,
+        oss_server::modules::core::auth_code::NEW_NAME
+    );
+    let p = z.start_login("Newcomer", "npw", true);
+    let r = reply(&mut z, p);
+    assert_eq!((r.code, r.demo_data), (0, 1));
+    z.send_form(p, &invented_form());
+    let mut stored = None;
+    wait(&mut [&mut z], |_| {
+        let s = Store::open(&file.0).expect("db");
+        let id = s.user("Newcomer").expect("q").expect("account").id;
+        stored = s.registration(id).expect("q");
+        stored.is_some()
+    });
+
+    // Logged in again, it is not asked: the form is on file.
+    let again = z.start_login("Newcomer", "npw", false);
+    let r = reply(&mut z, again);
+    assert_eq!((r.code, r.demo_data), (0, 0));
+
+    // The account made before has no form, so it is asked.
+    let p = z.start_login("Earlier", "epw", false);
+    let r = reply(&mut z, p);
+    assert_eq!((r.code, r.demo_data), (0, 1));
+    biller.stop();
+
+    let f = stored.expect("stored");
+    assert!(f.received.is_some());
+    assert_eq!(
+        (
+            f.real_name.as_str(),
+            f.email.as_str(),
+            f.city.as_str(),
+            f.state.as_str()
+        ),
+        (
+            "Invented Person",
+            "pilot@example.invalid",
+            "Testtown",
+            "Nowhereshire"
+        )
+    );
+    assert_eq!((f.sex, f.age), (b'F', 33));
+    assert_eq!(
+        (f.from_home, f.from_work, f.from_school),
+        (true, false, true)
+    );
+    assert_eq!(f.processor, 0);
+    assert!(f.win_owner.is_empty() && f.win_org.is_empty());
+    assert!(f.hardware.iter().all(String::is_empty));
+    let s = Store::open(&file.0).expect("reopen");
+    assert!(!s.has_registration(older.id).expect("q"));
 }

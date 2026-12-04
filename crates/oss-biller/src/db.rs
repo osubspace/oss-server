@@ -14,10 +14,28 @@
 //! [`Store::open`]) and keep working: the old verifier is kept for them, and
 //! the first time one verifies its password is re-hashed with Argon2id and
 //! stored. A wrong password changes nothing.
+//!
+//! # Registration forms
+//!
+//! The registration form a client sends when its zone asks (C2S `0x17`,
+//! which the zone passes on as S2B `0x0D`) is kept in the `registrations`
+//! table, one row per account: every field in a column of its own, and the
+//! form as it arrived in `form`. It is personal data -- an e-mail address,
+//! a real name, a town -- so it is never written to the log, and
+//! [`RegistrationForm`]'s `Debug` shows none of it. Only someone who can
+//! read the database file can read it, which `oss-biller --show NAME` does.
+//!
+//! Databases written before the table existed kept the form in
+//! `users.demographics`, as received. Opening one moves each such form into
+//! the table and empties that column, in one transaction (see
+//! [`Store::open`]); the column itself is left in place, unused.
 
+use std::fmt;
 use std::path::Path;
 
 use argon2::{Algorithm, Argon2, Params, PasswordHash, PasswordHasher, PasswordVerifier, Version};
+use oss_proto::Packet;
+use oss_proto::c2s::Registration;
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
@@ -69,6 +87,107 @@ pub struct Score {
     pub flag_points: u32,
 }
 
+/// How many hardware description strings a registration form carries.
+pub const HARDWARE_STRINGS: usize = 13;
+
+/// The longest form a zone passes on: C2S `0x17` is 766 bytes, and the zone
+/// sends it without its type byte (ASSS `S2B_UserDemographics.Data[765]`).
+pub const FORM_MAX: usize = Registration::LEN - 1;
+
+/// One account's registration form, as the client filled it in.
+///
+/// The first group of fields is what the player typed into the form; the
+/// second is what the original clients filled in about the computer
+/// (MERVBot's `generateRegForm` names each one). Text is read one character
+/// a byte, as the protocol's other text is, up to its first NUL.
+///
+/// Its `Debug` shows no field: everything here is personal data.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct RegistrationForm {
+    /// When it arrived (Unix seconds), or `None` for a form moved from an
+    /// older database, which did not record that.
+    pub received: Option<i64>,
+    /// Real name.
+    pub real_name: String,
+    /// E-mail address.
+    pub email: String,
+    /// City.
+    pub city: String,
+    /// State or country.
+    pub state: String,
+    /// `b'M'`, `b'F'`, or 0 when not given.
+    pub sex: u8,
+    /// Age, 0 when not given.
+    pub age: u8,
+    /// Connecting from home.
+    pub from_home: bool,
+    /// Connecting from work.
+    pub from_work: bool,
+    /// Connecting from school.
+    pub from_school: bool,
+    /// Processor type (586 for a Pentium), 0 when not given.
+    pub processor: u32,
+    /// The Windows registered owner.
+    pub win_owner: String,
+    /// The Windows registered organisation.
+    pub win_org: String,
+    /// The hardware description strings, [`HARDWARE_STRINGS`] of them, empty
+    /// where none was given.
+    pub hardware: Vec<String>,
+}
+
+impl fmt::Debug for RegistrationForm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RegistrationForm").finish_non_exhaustive()
+    }
+}
+
+fn latin1(b: &[u8]) -> String {
+    b.iter().map(|&c| char::from(c)).collect()
+}
+
+impl RegistrationForm {
+    /// Reads a form as a zone passes it on: C2S `0x17` without its type byte.
+    /// A shorter form is read as if padded with zeros, as ASSS passes on
+    /// whatever length arrived; `None` if it is longer than [`FORM_MAX`].
+    pub fn parse(data: &[u8]) -> Option<Self> {
+        if data.len() > FORM_MAX {
+            return None;
+        }
+        let mut packet = vec![0u8; Registration::LEN];
+        packet[0] = Registration::TYPE;
+        packet[1..1 + data.len()].copy_from_slice(data);
+        let r = Registration::decode(&packet).ok()?;
+        Some(Self {
+            received: None,
+            real_name: latin1(r.real_name.as_bytes()),
+            email: latin1(r.email.as_bytes()),
+            city: latin1(r.city.as_bytes()),
+            state: latin1(r.state.as_bytes()),
+            sex: r.sex,
+            age: r.age,
+            from_home: r.from_home != 0,
+            from_work: r.from_work != 0,
+            from_school: r.from_school != 0,
+            processor: r.processor,
+            win_owner: latin1(r.win_owner.as_bytes()),
+            win_org: latin1(r.win_org.as_bytes()),
+            hardware: r.hardware.iter().map(|h| latin1(h.as_bytes())).collect(),
+        })
+    }
+}
+
+/// What [`Store::add_registration`] did with a form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Filed {
+    /// Stored: the account had none.
+    Stored,
+    /// Not stored: the account already has one, and the first one stays.
+    AlreadyOnFile,
+    /// Not stored: longer than any client sends.
+    Unreadable,
+}
+
 /// The database.
 pub struct Store {
     db: Connection,
@@ -79,7 +198,62 @@ pub struct Store {
 ///
 /// - 0: the original tables, every password in the legacy format.
 /// - 1: `users.pw_format` and `squads.pw_format` added.
-const SCHEMA_VERSION: i64 = 1;
+/// - 2: the `registrations` table added, and the forms in
+///   `users.demographics` moved into it.
+const SCHEMA_VERSION: i64 = 2;
+
+/// The `registrations` table (schema version 2).
+const REGISTRATIONS_TABLE: &str = "CREATE TABLE registrations (
+        user_id INTEGER PRIMARY KEY,
+        received INTEGER,
+        real_name TEXT NOT NULL,
+        email TEXT NOT NULL,
+        city TEXT NOT NULL,
+        state TEXT NOT NULL,
+        sex INTEGER NOT NULL,
+        age INTEGER NOT NULL,
+        from_home INTEGER NOT NULL,
+        from_work INTEGER NOT NULL,
+        from_school INTEGER NOT NULL,
+        processor INTEGER NOT NULL,
+        win_owner TEXT NOT NULL,
+        win_org TEXT NOT NULL,
+        form BLOB NOT NULL
+     )";
+
+/// Writes `f`, read from `raw`, as `user_id`'s form unless one is on file.
+/// True if it was written.
+fn insert_registration(
+    db: &Connection,
+    user_id: u32,
+    f: &RegistrationForm,
+    raw: &[u8],
+) -> Result<bool> {
+    let n = db.execute(
+        "INSERT INTO registrations (user_id, received, real_name, email, city, state,
+            sex, age, from_home, from_work, from_school, processor, win_owner, win_org, form)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+         ON CONFLICT (user_id) DO NOTHING",
+        params![
+            user_id,
+            f.received,
+            f.real_name,
+            f.email,
+            f.city,
+            f.state,
+            f.sex,
+            f.age,
+            f.from_home,
+            f.from_work,
+            f.from_school,
+            f.processor,
+            f.win_owner,
+            f.win_org,
+            raw
+        ],
+    )?;
+    Ok(n == 1)
+}
 
 /// `pw_format` 0: `hash` is SHA-256 over `salt‖password`, then over
 /// `digest‖salt` for 4095 more rounds (32 raw bytes). Verified, never written.
@@ -215,13 +389,37 @@ fn migrate(db: &Connection) -> Result<()> {
         return Ok(());
     }
     let tx = db.unchecked_transaction()?;
-    for table in ["users", "squads"] {
-        if !has_column(&tx, table, "pw_format")? {
-            // Every row already there is in the legacy format, so the default
-            // marks them all correctly.
-            tx.execute_batch(&format!(
-                "ALTER TABLE {table} ADD COLUMN pw_format INTEGER NOT NULL DEFAULT {FORMAT_LEGACY}"
-            ))?;
+    if version < 1 {
+        for table in ["users", "squads"] {
+            if !has_column(&tx, table, "pw_format")? {
+                // Every row already there is in the legacy format, so the
+                // default marks them all correctly.
+                tx.execute_batch(&format!(
+                    "ALTER TABLE {table} ADD COLUMN pw_format INTEGER NOT NULL DEFAULT {FORMAT_LEGACY}"
+                ))?;
+            }
+        }
+    }
+    if version < 2 {
+        tx.execute_batch(REGISTRATIONS_TABLE)?;
+        // Forms an older biller kept whole in `users.demographics` move into
+        // the table, and the column is emptied, so no form is held twice. One
+        // that cannot be read (longer than any client sends) stays where it
+        // is.
+        let old: Vec<(u32, Vec<u8>)> = {
+            let mut st =
+                tx.prepare("SELECT id, demographics FROM users WHERE demographics IS NOT NULL")?;
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_>>()?
+        };
+        for (id, raw) in old {
+            if let Some(f) = RegistrationForm::parse(&raw) {
+                insert_registration(&tx, id, &f, &raw)?;
+                tx.execute(
+                    "UPDATE users SET demographics = NULL WHERE id = ?1",
+                    params![id],
+                )?;
+            }
         }
     }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -247,8 +445,10 @@ impl Store {
     /// Opens (creating if needed) a database file, and brings an older one up
     /// to date: a database from before Argon2id gains a `pw_format` column on
     /// `users` and `squads`, with every existing row marked as the legacy
-    /// format. That is done once, in one transaction; accounts are not
-    /// touched until they next log in.
+    /// format; and a database from before the `registrations` table gains
+    /// it, with every form kept in `users.demographics` moved into it. Each
+    /// step is done once, all in one transaction; passwords are not touched
+    /// until their accounts next log in.
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -434,13 +634,46 @@ impl Store {
         Ok(())
     }
 
-    /// Stores registration data.
-    pub fn set_demographics(&self, id: u32, data: &[u8]) -> Result<()> {
-        self.db.execute(
-            "UPDATE users SET demographics = ?2 WHERE id = ?1",
-            params![id, data],
-        )?;
-        Ok(())
+    /// Stores a registration form, as a zone passes it on (C2S `0x17` without
+    /// its type byte), received at `now`. The first form an account sends is
+    /// the one kept: a later one is not stored.
+    pub fn add_registration(&self, id: u32, data: &[u8], now: i64) -> Result<Filed> {
+        let Some(mut f) = RegistrationForm::parse(data) else {
+            return Ok(Filed::Unreadable);
+        };
+        f.received = Some(now);
+        Ok(if insert_registration(&self.db, id, &f, data)? {
+            Filed::Stored
+        } else {
+            Filed::AlreadyOnFile
+        })
+    }
+
+    /// Whether an account has a registration form on file.
+    pub fn has_registration(&self, id: u32) -> Result<bool> {
+        self.db
+            .query_row(
+                "SELECT 1 FROM registrations WHERE user_id = ?1",
+                params![id],
+                |_| Ok(()),
+            )
+            .optional()
+            .map(|r| r.is_some())
+    }
+
+    /// An account's registration form, if it has one on file.
+    pub fn registration(&self, id: u32) -> Result<Option<RegistrationForm>> {
+        let row: Option<(Option<i64>, Vec<u8>)> = self
+            .db
+            .query_row(
+                "SELECT received, form FROM registrations WHERE user_id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.and_then(|(received, raw)| {
+            RegistrationForm::parse(&raw).map(|f| RegistrationForm { received, ..f })
+        }))
     }
 
     /// Bans or unbans an account.
@@ -920,6 +1153,219 @@ mod tests {
                 .expect("version");
         }
         assert!(Store::open(&file.0).is_err());
+    }
+
+    // ---- registration forms -------------------------------------------------
+    //
+    // Every value below is invented.
+
+    /// An invented form as a zone passes it on: C2S `0x17` without its type
+    /// byte, 765 bytes.
+    fn invented_form() -> Vec<u8> {
+        use oss_proto::wire::FixedStr;
+        let mut hardware = [FixedStr::<40>::default(); HARDWARE_STRINGS];
+        hardware[0] = FixedStr::new(b"Invented Display Adapter");
+        hardware[12] = FixedStr::new(b"Invented Sound Card");
+        let r = Registration {
+            real_name: FixedStr::new(b"Invented Person"),
+            email: FixedStr::new(b"pilot@example.invalid"),
+            city: FixedStr::new(b"Testtown"),
+            state: FixedStr::new(b"Nowhereshire"),
+            sex: b'M',
+            age: 41,
+            from_home: 1,
+            from_work: 1,
+            from_school: 0,
+            processor: 586,
+            unknown1: 0,
+            unknown2: 0,
+            win_owner: FixedStr::new(b"Invented Owner"),
+            win_org: FixedStr::new(b"Invented Org"),
+            hardware,
+        };
+        let mut out = Vec::new();
+        r.encode(&mut out);
+        assert_eq!(out.len(), Registration::LEN);
+        out[1..].to_vec()
+    }
+
+    fn assert_invented(f: &RegistrationForm) {
+        assert_eq!(f.real_name, "Invented Person");
+        assert_eq!(f.email, "pilot@example.invalid");
+        assert_eq!(f.city, "Testtown");
+        assert_eq!(f.state, "Nowhereshire");
+        assert_eq!((f.sex, f.age), (b'M', 41));
+        assert_eq!(
+            (f.from_home, f.from_work, f.from_school),
+            (true, true, false)
+        );
+        assert_eq!(f.processor, 586);
+        assert_eq!(
+            (f.win_owner.as_str(), f.win_org.as_str()),
+            ("Invented Owner", "Invented Org")
+        );
+        assert_eq!(f.hardware.len(), HARDWARE_STRINGS);
+        assert_eq!(f.hardware[0], "Invented Display Adapter");
+        assert_eq!(f.hardware[12], "Invented Sound Card");
+        assert!(f.hardware[1..12].iter().all(String::is_empty));
+    }
+
+    #[test]
+    fn a_form_is_stored_once_with_every_field() {
+        let s = Store::in_memory().expect("db");
+        let a = s.create_user("Former", "pw", 0).expect("create");
+        let b = s.create_user("Other", "pw", 0).expect("create");
+        assert!(!s.has_registration(a.id).expect("q"));
+        assert_eq!(s.registration(a.id).expect("q"), None);
+
+        let form = invented_form();
+        assert_eq!(
+            s.add_registration(a.id, &form, 1_700_000_000),
+            Ok(Filed::Stored)
+        );
+        assert!(s.has_registration(a.id).expect("q"));
+        assert!(!s.has_registration(b.id).expect("q"));
+        let f = s.registration(a.id).expect("q").expect("on file");
+        assert_eq!(f.received, Some(1_700_000_000));
+        assert_invented(&f);
+
+        // The first form stays: a later one is not stored.
+        let mut other = vec![0u8; FORM_MAX];
+        other[32..43].copy_from_slice(b"x@y.invalid");
+        assert_eq!(
+            s.add_registration(a.id, &other, 1_800_000_000),
+            Ok(Filed::AlreadyOnFile)
+        );
+        assert_eq!(s.registration(a.id).expect("q"), Some(f));
+
+        // The readable columns hold what the form says.
+        let (email, processor): (String, u32) =
+            s.db.query_row(
+                "SELECT email, processor FROM registrations WHERE user_id = ?1",
+                params![a.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("row");
+        assert_eq!((email.as_str(), processor), ("pilot@example.invalid", 586));
+    }
+
+    #[test]
+    fn a_short_form_is_read_as_padded_and_a_long_one_is_refused() {
+        let s = Store::in_memory().expect("db");
+        let u = s.create_user("Former", "pw", 0).expect("create");
+        // Longer than any client sends: not stored, and nothing panics.
+        assert_eq!(
+            s.add_registration(u.id, &[b'a'; FORM_MAX + 1], 0),
+            Ok(Filed::Unreadable)
+        );
+        assert!(!s.has_registration(u.id).expect("q"));
+        // Only the real name and e-mail: the rest reads as not given.
+        let form = invented_form();
+        assert_eq!(s.add_registration(u.id, &form[..96], 0), Ok(Filed::Stored));
+        let f = s.registration(u.id).expect("q").expect("on file");
+        assert_eq!(
+            (f.real_name.as_str(), f.email.as_str()),
+            ("Invented Person", "pilot@example.invalid")
+        );
+        assert_eq!((f.city.as_str(), f.sex, f.processor), ("", 0, 0));
+        assert_eq!(f.hardware.len(), HARDWARE_STRINGS);
+        // An empty one is a form with nothing given.
+        let v = s.create_user("Blank", "pw", 0).expect("create");
+        assert_eq!(s.add_registration(v.id, &[], 0), Ok(Filed::Stored));
+        assert_eq!(
+            s.registration(v.id).expect("q").map(|f| f.email),
+            Some(String::new())
+        );
+        // A field with no NUL ends at its own length.
+        let mut full = vec![b'e'; FORM_MAX];
+        full[..32].fill(b'n');
+        assert_eq!(
+            RegistrationForm::parse(&full).map(|f| (f.real_name.len(), f.email.len())),
+            Some((32, 64))
+        );
+    }
+
+    #[test]
+    fn a_forms_debug_shows_none_of_it() {
+        let f = RegistrationForm::parse(&invented_form()).expect("form");
+        let shown = format!("{f:?} {f:#?}");
+        for secret in ["Invented", "pilot", "example", "Testtown", "Nowhere", "586"] {
+            assert!(!shown.contains(secret), "{shown}");
+        }
+    }
+
+    /// Writes `form` into `users.demographics` for `name`, as a biller from
+    /// before the `registrations` table stored it.
+    fn old_style_form(db: &Connection, name: &str, form: &[u8]) {
+        db.execute(
+            "UPDATE users SET demographics = ?2 WHERE name = ?1",
+            params![name, form],
+        )
+        .expect("old form");
+    }
+
+    fn demographics(s: &Store, name: &str) -> Option<Vec<u8>> {
+        s.db.query_row(
+            "SELECT demographics FROM users WHERE name = ?1",
+            params![name],
+            |r| r.get(0),
+        )
+        .expect("row")
+    }
+
+    /// A version 0 and a version 1 file, each with a form kept the old way,
+    /// open with the form moved into the table and the old column emptied.
+    #[test]
+    fn forms_kept_by_an_older_biller_move_into_the_table() {
+        for from in [0, 1] {
+            let file = TempDb::new(&format!("forms-v{from}"));
+            {
+                let old = Connection::open(&file.0).expect("create old file");
+                old.execute_batch(SCHEMA_V0).expect("old schema");
+                insert_legacy_rows(&old);
+                if from == 1 {
+                    old.execute_batch(
+                        "ALTER TABLE users ADD COLUMN pw_format INTEGER NOT NULL DEFAULT 0;
+                         ALTER TABLE squads ADD COLUMN pw_format INTEGER NOT NULL DEFAULT 0;
+                         PRAGMA user_version = 1;",
+                    )
+                    .expect("v1");
+                }
+                old_style_form(&old, "Oldtimer", &invented_form());
+                // One no client could send stays where it is.
+                old.execute(
+                    "INSERT INTO users (name, salt, hash, created, demographics)
+                     VALUES ('Overlong', X'', X'', 0, ?1)",
+                    params![vec![b'a'; FORM_MAX + 1]],
+                )
+                .expect("overlong");
+            }
+            let s = Store::open(&file.0).expect("open old file");
+            let v: i64 =
+                s.db.pragma_query_value(None, "user_version", |r| r.get(0))
+                    .expect("version");
+            assert_eq!(v, SCHEMA_VERSION, "from v{from}");
+            let id = s.user("Oldtimer").expect("q").expect("user").id;
+            let f = s.registration(id).expect("q").expect("moved");
+            assert_eq!(f.received, None, "from v{from}");
+            assert_invented(&f);
+            assert_eq!(demographics(&s, "Oldtimer"), None, "from v{from}");
+            let long = s.user("Overlong").expect("q").expect("user").id;
+            assert!(!s.has_registration(long).expect("q"));
+            assert_eq!(
+                demographics(&s, "Overlong").map(|d| d.len()),
+                Some(FORM_MAX + 1)
+            );
+            // The passwords came through as well.
+            assert!(s.check_password(id, LEGACY_USER_PW).expect("pw"));
+            drop(s);
+            // Opening it again changes nothing.
+            let s = Store::open(&file.0).expect("reopen");
+            assert_eq!(
+                s.registration(id).expect("q").map(|f| f.email),
+                Some("pilot@example.invalid".into())
+            );
+        }
     }
 
     #[test]
