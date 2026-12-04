@@ -501,6 +501,11 @@ impl Biller {
                 "a further registration form from {name} ({id}) was not stored: \
                  the first one stays on file"
             ),
+            Ok(db::Filed::Blank) => tracing::info!(
+                target: "biller",
+                "a blank registration form from {name} ({id}) was not stored; \
+                 it is asked again at its next login"
+            ),
             Ok(db::Filed::Unreadable) => tracing::warn!(
                 target: "biller",
                 "a registration form from {name} ({id}) was {} bytes, longer than \

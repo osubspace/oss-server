@@ -175,6 +175,18 @@ impl RegistrationForm {
             hardware: r.hardware.iter().map(|h| latin1(h.as_bytes())).collect(),
         })
     }
+
+    /// Whether the player answered nothing at all: no e-mail, name, city,
+    /// state, age, sex or place connected from. Such a form is not kept, so
+    /// the account is asked again rather than counted as registered for good.
+    pub fn is_blank(&self) -> bool {
+        [&self.email, &self.real_name, &self.city, &self.state]
+            .iter()
+            .all(|s| s.trim().is_empty())
+            && self.age == 0
+            && self.sex == 0
+            && !(self.from_home || self.from_work || self.from_school)
+    }
 }
 
 /// What [`Store::add_registration`] did with a form.
@@ -186,6 +198,8 @@ pub enum Filed {
     AlreadyOnFile,
     /// Not stored: longer than any client sends.
     Unreadable,
+    /// Not stored: nothing in it was answered ([`RegistrationForm::is_blank`]).
+    Blank,
 }
 
 /// The database.
@@ -203,7 +217,9 @@ pub struct Store {
 const SCHEMA_VERSION: i64 = 2;
 
 /// The `registrations` table (schema version 2).
-const REGISTRATIONS_TABLE: &str = "CREATE TABLE registrations (
+// `IF NOT EXISTS`, so a second process migrating the same file at the same
+// moment (`--show` during the biller's first start) finds the table made.
+const REGISTRATIONS_TABLE: &str = "CREATE TABLE IF NOT EXISTS registrations (
         user_id INTEGER PRIMARY KEY,
         received INTEGER,
         real_name TEXT NOT NULL,
@@ -404,16 +420,18 @@ fn migrate(db: &Connection) -> Result<()> {
         tx.execute_batch(REGISTRATIONS_TABLE)?;
         // Forms an older biller kept whole in `users.demographics` move into
         // the table, and the column is emptied, so no form is held twice. One
-        // that cannot be read (longer than any client sends) stays where it
-        // is.
+        // that cannot be read (longer than any client sends), a blank one,
+        // and any value that is not a blob (only a hand edit could make one)
+        // stay where they are, and the account is asked for a form.
         let old: Vec<(u32, Vec<u8>)> = {
-            let mut st =
-                tx.prepare("SELECT id, demographics FROM users WHERE demographics IS NOT NULL")?;
+            let mut st = tx.prepare(
+                "SELECT id, demographics FROM users WHERE typeof(demographics) = 'blob'",
+            )?;
             st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<Result<_>>()?
         };
         for (id, raw) in old {
-            if let Some(f) = RegistrationForm::parse(&raw) {
+            if let Some(f) = RegistrationForm::parse(&raw).filter(|f| !f.is_blank()) {
                 insert_registration(&tx, id, &f, &raw)?;
                 tx.execute(
                     "UPDATE users SET demographics = NULL WHERE id = ?1",
@@ -636,11 +654,16 @@ impl Store {
 
     /// Stores a registration form, as a zone passes it on (C2S `0x17` without
     /// its type byte), received at `now`. The first form an account sends is
-    /// the one kept: a later one is not stored.
+    /// the one kept: a later one is not stored. A blank one
+    /// ([`RegistrationForm::is_blank`]) is not stored either, so the account
+    /// is asked again.
     pub fn add_registration(&self, id: u32, data: &[u8], now: i64) -> Result<Filed> {
         let Some(mut f) = RegistrationForm::parse(data) else {
             return Ok(Filed::Unreadable);
         };
+        if f.is_blank() {
+            return Ok(Filed::Blank);
+        }
         f.received = Some(now);
         Ok(if insert_registration(&self.db, id, &f, data)? {
             Filed::Stored
@@ -1269,13 +1292,20 @@ mod tests {
         );
         assert_eq!((f.city.as_str(), f.sex, f.processor), ("", 0, 0));
         assert_eq!(f.hardware.len(), HARDWARE_STRINGS);
-        // An empty one is a form with nothing given.
+        // A form with nothing answered is not kept, so the account is still
+        // asked; machine details alone do not count as an answer. One answer
+        // is enough.
         let v = s.create_user("Blank", "pw", 0).expect("create");
-        assert_eq!(s.add_registration(v.id, &[], 0), Ok(Filed::Stored));
-        assert_eq!(
-            s.registration(v.id).expect("q").map(|f| f.email),
-            Some(String::new())
-        );
+        assert_eq!(s.add_registration(v.id, &[], 0), Ok(Filed::Blank));
+        let mut machine_only = vec![0u8; FORM_MAX];
+        machine_only[157..161].copy_from_slice(&586u32.to_le_bytes());
+        machine_only[165..170].copy_from_slice(b"Owner");
+        assert_eq!(s.add_registration(v.id, &machine_only, 0), Ok(Filed::Blank));
+        assert!(!s.has_registration(v.id).expect("q"));
+        let mut age_only = vec![0u8; FORM_MAX];
+        age_only[153] = 20;
+        assert_eq!(s.add_registration(v.id, &age_only, 0), Ok(Filed::Stored));
+        assert_eq!(s.registration(v.id).expect("q").map(|f| f.age), Some(20));
         // A field with no NUL ends at its own length.
         let mut full = vec![b'e'; FORM_MAX];
         full[..32].fill(b'n');
@@ -1339,6 +1369,15 @@ mod tests {
                     params![vec![b'a'; FORM_MAX + 1]],
                 )
                 .expect("overlong");
+                // Nor does a blank one, nor a value that is not a blob, which
+                // must not stop the database opening.
+                old.execute_batch(
+                    "INSERT INTO users (name, salt, hash, created, demographics)
+                     VALUES ('Emptyform', X'', X'', 0, X'');
+                     INSERT INTO users (name, salt, hash, created, demographics)
+                     VALUES ('Texty', X'', X'', 0, 'not a form');",
+                )
+                .expect("odd rows");
             }
             let s = Store::open(&file.0).expect("open old file");
             let v: i64 =
@@ -1356,6 +1395,10 @@ mod tests {
                 demographics(&s, "Overlong").map(|d| d.len()),
                 Some(FORM_MAX + 1)
             );
+            for name in ["Emptyform", "Texty"] {
+                let u = s.user(name).expect("q").expect("user").id;
+                assert!(!s.has_registration(u).expect("q"), "{name} from v{from}");
+            }
             // The passwords came through as well.
             assert!(s.check_password(id, LEGACY_USER_PW).expect("pw"));
             drop(s);
