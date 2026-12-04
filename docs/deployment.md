@@ -379,6 +379,33 @@ biller opens an upgraded database but cannot verify a password that has
 moved to Argon2id, so going back means restoring the copy. An account that
 never logs in again keeps its old hash.
 
+### Registration forms
+
+Like SubSpace's own billers, `oss-biller` asks each account that has no
+registration form on file for one when it logs in: a new account straight
+after it is created, and an account made before this version at its next
+login. The player's client shows its *Player Information* box (e-mail
+required; real name, city, state or country, age, sex, and whether they
+connect from home, work or school optional), and the zone passes the answer
+to the biller. Once a form is on file the account is not asked again, and a
+later form does not replace it. `--registration-form off` stops the asking;
+a form a client sends anyway is still kept.
+
+**The form is personal data.** It is kept in the biller's database file, in
+a `registrations` table, and nowhere else: the biller's log names the
+account, never what the form says. Whoever can read the database file can
+read the forms, so keep it, and its backups, readable only by the account the
+biller runs as. To see one account's form:
+
+```bash
+oss-biller --db /var/lib/oss-biller/biller.db --show NAME
+```
+
+A database written by an earlier build gains the table the first time it is
+opened (by the biller or by `--show`), in one transaction. **Back the file up
+first:** an older biller refuses to open a database once it has been
+upgraded, so going back means restoring the copy.
+
 ## Upgrading
 
 Container: rebuild or pull the image and recreate the container. The zone
