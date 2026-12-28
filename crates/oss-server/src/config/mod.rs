@@ -41,9 +41,14 @@ pub struct ZoneDir {
 }
 
 impl ZoneDir {
-    /// Wraps a zone root directory.
+    /// Wraps a zone root directory. A relative one is taken from the current
+    /// directory, now: a found file's path holds the root, and is joined to it
+    /// again to be read, which only an absolute path comes through unchanged.
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        let root = root.into();
+        Self {
+            root: std::path::absolute(&root).unwrap_or(root),
+        }
     }
 
     /// The zone root.
@@ -331,6 +336,16 @@ mod tests {
 #[cfg(test)]
 mod write_tests {
     use super::*;
+
+    /// `--zone zone`, `--zone ./zone` and the like. Tests run in the package's
+    /// folder; the bundled zone is two above it.
+    #[test]
+    fn a_zone_folder_can_be_given_relative_to_the_current_one() {
+        for dir in ["../../zone", "./../../zone", "../../zone/"] {
+            let m = ConfigManager::new(ZoneDir::new(dir)).expect(dir);
+            assert!(m.global().get("Directory", "Name").is_some(), "{dir}");
+        }
+    }
 
     #[test]
     fn set_writes_back_and_rereads_identically() {
