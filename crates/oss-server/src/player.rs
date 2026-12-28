@@ -197,11 +197,20 @@ pub struct Player {
     pub flags_carried: i16,
     /// Host this player is attached to as a turret.
     pub attached: Option<PlayerId>,
+    /// That ride is over by the rules every client follows (a death, a change of
+    /// ship or freq, the host leaving or shaking its turrets off), and this
+    /// player's client has yet to say it let go.
+    pub attach_over: bool,
     /// Module-owned per-player data.
     pub ext: Extensions,
 }
 
 impl Player {
+    /// The host this player rides, unless that ride is over.
+    pub fn riding(&self) -> Option<PlayerId> {
+        self.attached.filter(|_| !self.attach_over)
+    }
+
     fn new(id: PlayerId, kind: ClientKind, now: Ticks) -> Self {
         Self {
             id,
@@ -235,6 +244,7 @@ impl Player {
             score: Score::default(),
             flags_carried: 0,
             attached: None,
+            attach_over: false,
             ext: Extensions::default(),
         }
     }

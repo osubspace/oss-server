@@ -446,7 +446,7 @@ fn relay(
         let (ix, iy) = d.map_or((0, 0), |d| (i64::from(d.x), i64::from(d.y)));
         let dist = (((x1 - ix).pow(2) + (y1 - iy).pow(2)) as f64).sqrt() as i64;
         let watching = d.is_some_and(|d| d.speccing == Some(pid));
-        let turret = i.attached == Some(pid);
+        let turret = i.riding() == Some(pid);
         let radar = dist <= cfg.pos_pix && dist < radar_cut;
         let near = if send_wpn {
             dist <= range || (wtype == weapon_type::NONE && radar)
@@ -1098,13 +1098,17 @@ impl Module for GameModule {
                 && let Some(p) = z.players.get_mut(ev.player)
             {
                 p.attached = None;
+                p.attach_over = false;
             }
-            if ev.action == Action::LeaveArena
-                && let Some(d) = gd(z, ev.player)
-            {
-                d.regions.clear();
+            if ev.action == Action::LeaveArena {
+                end_riders(z, ev.player);
+                if let Some(d) = gd(z, ev.player) {
+                    d.regions.clear();
+                }
             }
         });
+        zone.on::<Kill>(me, Scope::Global, |z, k| end_attaches(z, k.killed));
+        zone.on::<ShipFreqChange>(me, Scope::Global, |z, ev| end_attaches(z, ev.player));
         zone.on::<super::arenaman::ArenaAction>(me, Scope::Global, |z, ev| {
             use super::arenaman::ArenaActionKind;
             if matches!(
@@ -1422,12 +1426,14 @@ fn on_attach(zone: &mut Zone, pid: PlayerId, pkt: &[u8]) {
         }
         to
     };
-    if zone.players.get(pid).is_some_and(|p| p.attached == host) {
+    let Some(p) = zone.players.get_mut(pid) else {
+        return;
+    };
+    if p.attached == host && !p.attach_over {
         return;
     }
-    if let Some(p) = zone.players.get_mut(pid) {
-        p.attached = host;
-    }
+    p.attached = host;
+    p.attach_over = false;
     let mut buf = Vec::with_capacity(5);
     Turret {
         pid: pid.0 as i16,
@@ -1442,6 +1448,29 @@ fn on_attach(zone: &mut Zone, pid: PlayerId, pkt: &[u8]) {
     });
 }
 
+/// `host`'s turrets are off it.
+///
+/// ASSS leaves this to the clients: each lets go by itself and says so (C2S
+/// `0x10` with -1), and until it does the server keeps the pair and ignores the
+/// rider asking for the same host. Some clients let go and never say, and could
+/// not ride that host again until they left the arena. So the pair is kept, and
+/// what a client is sent stays as ASSS has it, but a rider whose ride is over
+/// is no longer refused.
+fn end_riders(zone: &mut Zone, host: PlayerId) {
+    for p in zone.players.iter_mut().filter(|p| p.attached == Some(host)) {
+        p.attach_over = true;
+    }
+}
+
+/// `pid` died or changed ship or freq: it is off its host, and its turrets are
+/// off it.
+fn end_attaches(zone: &mut Zone, pid: PlayerId) {
+    if let Some(p) = zone.players.get_mut(pid) {
+        p.attach_over = p.attached.is_some();
+    }
+    end_riders(zone, pid);
+}
+
 fn on_kickoff(zone: &mut Zone, pid: PlayerId, _pkt: &[u8]) {
     let Some(p) = zone.players.get(pid) else {
         return;
@@ -1449,6 +1478,7 @@ fn on_kickoff(zone: &mut Zone, pid: PlayerId, _pkt: &[u8]) {
     let (Some(arena), PlayerStatus::Playing) = (p.arena, p.status) else {
         return;
     };
+    end_riders(zone, pid);
     let mut buf = Vec::with_capacity(3);
     TurretKickoff { pid: pid.0 as i16 }.encode(&mut buf);
     zone.send_to_arena(arena, None, &buf, SendFlags::RELIABLE);

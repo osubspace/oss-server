@@ -532,6 +532,81 @@ fn turrets_attach_and_kickoff() {
     assert_eq!(h.zone.players.get(c).and_then(|p| p.attached), None);
 }
 
+/// A rider whose ride ended by the rules, and whose client never said it let
+/// go, can ride the same host again; one still riding is not attached twice.
+#[test]
+fn a_ride_that_ended_can_be_taken_again() {
+    let mut h = H::new("[Team]\nDesiredTeams = 1\n", None);
+    let host = h.player("alpha", 0);
+    let rider = h.player("charlie", 1);
+    h.take(host);
+    let attach = |h: &mut H, to: i16| {
+        let mut buf = Vec::new();
+        c2s::AttachTo { pid: to }.encode(&mut buf);
+        h.send(rider, &buf);
+        of(&h.take(host), s2c::kind::TURRET).len()
+    };
+    let to = host.0 as i16;
+    let death = |killer: PlayerId| {
+        let mut buf = Vec::new();
+        c2s::Death {
+            killer: killer.0 as i16,
+            bounty: 0,
+        }
+        .encode(&mut buf);
+        buf
+    };
+    assert_eq!(attach(&mut h, to), 1);
+    assert_eq!(attach(&mut h, to), 0, "already on it");
+    type End<'a> = (&'a str, Box<dyn Fn(&mut H)>);
+    let ends: [End; 6] = [
+        (
+            "the rider died",
+            Box::new(move |h| h.send(rider, &death(host))),
+        ),
+        (
+            "the host died",
+            Box::new(move |h| h.send(host, &death(rider))),
+        ),
+        (
+            "the rider changed ship",
+            Box::new(move |h| h.send(rider, &[c2s::kind::SET_SHIP, 3])),
+        ),
+        (
+            "the host changed ship",
+            Box::new(move |h| h.send(host, &[c2s::kind::SET_SHIP, 4])),
+        ),
+        (
+            "the host shook it off",
+            Box::new(move |h| h.send(host, &[c2s::kind::TURRET_KICKOFF])),
+        ),
+        (
+            "the rider changed team and came back",
+            Box::new(move |h| {
+                for freq in [5, 0] {
+                    let mut buf = Vec::new();
+                    c2s::SetFreq { freq }.encode(&mut buf);
+                    h.send(rider, &buf);
+                }
+            }),
+        ),
+    ];
+    for (what, end) in &ends {
+        end(&mut h);
+        h.take(host);
+        assert!(
+            h.zone.players.get(rider).is_some_and(|p| p.attach_over),
+            "{what}"
+        );
+        assert_eq!(attach(&mut h, to), 1, "{what}: on again");
+        assert_eq!(attach(&mut h, to), 0, "{what}: still once");
+        end(&mut h);
+        h.take(host);
+        assert_eq!(attach(&mut h, -1), 1, "{what}: its letting go is passed on");
+        assert_eq!(attach(&mut h, to), 1, "{what}: and on again");
+    }
+}
+
 #[test]
 fn king_of_the_hill() {
     let conf = "[Modules]\nAttachModules = koth\n[King]\nMinPlaying = 2\nExpireTime = 1000\nDeathCount = 0\n[Team]\nDesiredTeams = 2\n";
