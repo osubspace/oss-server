@@ -869,7 +869,9 @@ fn c_default(zone: &mut Zone, inv: &Invocation<'_>) {
         return;
     };
     if !matches!(inv.target, Target::Arena(_)) {
-        tracing::debug!(target: "billing_ssc", pid = p.0, "unknown command with bad target: {}", inv.params);
+        // the name only: the biller's own commands (`password`, `squadjoin`)
+        // take passwords
+        tracing::debug!(target: "billing_ssc", pid = p.0, cmd = super::cmdman::loggable_name(inv.name), "unknown command with bad target");
         return;
     }
     if !super::chat::allowed(zone, p, mask_type::BCOMMAND) {

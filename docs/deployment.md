@@ -231,6 +231,13 @@ Before that, two things are worth doing:
 
    then, in the game, `?grplogin sysop <that password>`.
 
+   Versions up to and including 0.1.0-dev15 wrote that command to the log with
+   the password in it, and did the same for `?passwd`, `?local_password`, and
+   `?setg` or `?seta` of a password or token. With `debug` logging on, so did a
+   command for the user database server sent as a private message, such as
+   `?password`. If you have used one of them, change that password after you
+   update, and delete the old logs or keep them private.
+
 2. **Decide who may log in.** You do not have to do this before the zone is
    safe to start — the server will not leave itself open. The first time it
    starts it generates one shared zone password, prints it, and writes it into

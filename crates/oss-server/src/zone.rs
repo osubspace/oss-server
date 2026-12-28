@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use crate::arena::{ArenaId, Arenas};
-use crate::commands::{CommandFn, Commands, Invocation};
+use crate::commands::{CommandFn, Commands, Invocation, LogParams, log_as_typed};
 use crate::config::{ConfigManager, ZoneDir};
 use crate::module::{ModuleCatalog, ModuleManager};
 use crate::net::{Outbox, SendFlags};
@@ -266,7 +266,8 @@ impl Zone {
         self.timers.add(owner, now, delay, interval, Arc::new(f))
     }
 
-    /// Registers a command.
+    /// Registers a command. Its parameters are logged as typed: a command
+    /// that takes a password needs [`Zone::add_command_logged`].
     pub fn add_command(
         &mut self,
         owner: Owner,
@@ -275,8 +276,23 @@ impl Zone {
         help: Option<&str>,
         f: impl Fn(&mut Zone, &Invocation<'_>) + Send + Sync + 'static,
     ) {
+        self.add_command_logged(owner, name, arena, help, log_as_typed, f);
+    }
+
+    /// Registers a command, with `log_params` deciding what the log may hold
+    /// of its parameters.
+    pub fn add_command_logged(
+        &mut self,
+        owner: Owner,
+        name: &str,
+        arena: Option<ArenaId>,
+        help: Option<&str>,
+        log_params: LogParams,
+        f: impl Fn(&mut Zone, &Invocation<'_>) + Send + Sync + 'static,
+    ) {
         let f: CommandFn = Arc::new(f);
-        self.commands.add(owner, name, arena, help, f);
+        self.commands
+            .add_logged(owner, name, arena, help, log_params, f);
     }
 
     // ---- lifecycle --------------------------------------------------------

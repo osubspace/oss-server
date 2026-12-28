@@ -51,7 +51,7 @@ use std::sync::Arc;
 
 use md5::{Digest, Md5};
 
-use crate::commands::{Invocation, Target};
+use crate::commands::{Invocation, Target, log_hidden};
 use crate::config::to_latin1;
 use crate::module::{Module, ModuleError};
 use crate::player::PlayerId;
@@ -436,8 +436,9 @@ impl Module for AuthFileModule {
                 p.ext.remove::<PwData>();
             }
         });
-        zone.add_command(me, "passwd", None, Some(PASSWD_HELP), c_passwd);
-        zone.add_command(me, "local_password", None, Some(PASSWD_HELP), c_passwd);
+        for name in ["passwd", "local_password"] {
+            zone.add_command_logged(me, name, None, Some(PASSWD_HELP), log_hidden, c_passwd);
+        }
         zone.add_command(
             me,
             "addallowed",
@@ -445,11 +446,13 @@ impl Module for AuthFileModule {
             Some("Module: auth_file\nTargets: none\nArgs: <player name>\nAdds a player to passwd.conf with no set password.\n"),
             c_addallowed,
         );
-        zone.add_command(
+        // it takes no parameters, but its name invites a password
+        zone.add_command_logged(
             me,
             "set_local_password",
             None,
             Some("Module: auth_file\nTargets: player\nArgs: none\nSets a player's local password to the one they logged in with.\n"),
+            log_hidden,
             c_set_local_password,
         );
         Ok(())

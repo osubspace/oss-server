@@ -4,6 +4,7 @@
 //! attached to. Parsing chat into commands, targets and capability checks are
 //! done by the `cmdman` module; this is only the table.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -43,6 +44,24 @@ pub struct Invocation<'a> {
 /// A command handler.
 pub type CommandFn = Arc<dyn Fn(&mut Zone, &Invocation<'_>) + Send + Sync>;
 
+/// What the log may hold of a command's parameters.
+///
+/// Every command that runs is logged with its parameters, and a log is read,
+/// copied and kept by people who were never meant to have a password. So a
+/// command that takes one says here what may be written instead.
+pub type LogParams = for<'a> fn(&'a str) -> Cow<'a, str>;
+
+/// The parameters as typed: for every command that takes no secret.
+pub fn log_as_typed(params: &str) -> Cow<'_, str> {
+    Cow::Borrowed(params)
+}
+
+/// `...` in place of the parameters, if there are any. ASSS does this for a
+/// list of names it keeps itself (`cmdman.c`, `dontlog`).
+pub fn log_hidden(params: &str) -> Cow<'_, str> {
+    Cow::Borrowed(if params.is_empty() { "" } else { "..." })
+}
+
 /// A registered command.
 #[derive(Clone)]
 pub struct Command {
@@ -54,6 +73,8 @@ pub struct Command {
     pub handler: CommandFn,
     /// Help text for `?help`.
     pub help: Option<Arc<str>>,
+    /// What the log may hold of its parameters.
+    pub log_params: LogParams,
 }
 
 /// All registered commands.
@@ -64,13 +85,28 @@ pub struct Commands {
 }
 
 impl Commands {
-    /// Registers `name` (case-insensitive).
+    /// Registers `name` (case-insensitive). Its parameters are logged as
+    /// typed: a command that takes a password needs [`Commands::add_logged`].
     pub fn add(
         &mut self,
         owner: Owner,
         name: &str,
         arena: Option<ArenaId>,
         help: Option<&str>,
+        handler: CommandFn,
+    ) {
+        self.add_logged(owner, name, arena, help, log_as_typed, handler);
+    }
+
+    /// Registers `name`, with `log_params` deciding what the log may hold of
+    /// its parameters.
+    pub fn add_logged(
+        &mut self,
+        owner: Owner,
+        name: &str,
+        arena: Option<ArenaId>,
+        help: Option<&str>,
+        log_params: LogParams,
         handler: CommandFn,
     ) {
         self.map
@@ -81,6 +117,7 @@ impl Commands {
                 arena,
                 handler,
                 help: help.map(Arc::from),
+                log_params,
             });
     }
 

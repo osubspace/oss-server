@@ -232,6 +232,60 @@ fn chats(pkts: &[Vec<u8>]) -> Vec<(u8, String)> {
         .collect()
 }
 
+/// Where a captured log goes.
+#[derive(Clone, Default)]
+struct LogBuf(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuf {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("lock").extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `?password` and the biller's other commands carry passwords. One typed in
+/// a private message is not sent on, and its log line (at `debug`) names the
+/// command without what followed it.
+#[test]
+fn a_biller_command_sent_to_a_player_is_logged_without_its_password() {
+    let (mut h, s, alice) = scripted_with("alice");
+    let bob = login_as(&mut h, &s, "bob");
+    h.enter(alice);
+    h.enter(bob);
+    sent(&s);
+    let buf = LogBuf::default();
+    let out = buf.clone();
+    let sub = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .with_writer(move || out.clone())
+        .finish();
+    tracing::subscriber::with_default(sub, || {
+        let to = i16::try_from(bob.0).expect("pid");
+        h.chat(alice, chat_type::PRIVATE, to, "?password=pw-Zq7Kx2");
+        h.chat(alice, chat_type::PRIVATE, to, "?password:pw-Zq7Kx2");
+    });
+    let log = String::from_utf8(buf.0.lock().expect("lock").clone()).expect("utf-8");
+    let lines: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("unknown command") && l.contains("cmd=\"password\""))
+        .collect();
+    assert_eq!(lines.len(), 2, "{log}");
+    assert!(
+        !log.contains("Zq7Kx2"),
+        "the password is in the log:\n{log}"
+    );
+    assert!(
+        !sent(&s)
+            .iter()
+            .any(|d| d.windows(6).any(|w| w == b"Zq7Kx2")),
+        "a command aimed at a player is not the biller's"
+    );
+}
+
 fn scripted() -> (H, Arc<Mutex<Script>>) {
     let mut h = H::new(GLOBAL);
     let script = Arc::new(Mutex::new(Script::default()));

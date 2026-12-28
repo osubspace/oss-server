@@ -23,11 +23,13 @@
 //! does nothing gracefully when it is absent. Nothing is held, so there is
 //! nothing to release and the two commands would have no work to do.
 
+use std::borrow::Cow;
+
 use oss_proto::Packet;
 use oss_proto::s2c::{ArenaEntry, ArenaList, PrizeReceive, ShipReset, WarpTo};
 
 use crate::arena::ArenaStatus;
-use crate::commands::{Invocation, Target};
+use crate::commands::{Invocation, LogParams, Target, log_as_typed, log_hidden};
 use crate::config::to_latin1;
 use crate::module::{Module, ModuleError};
 use crate::net::SendFlags;
@@ -772,6 +774,42 @@ fn parse_setting(params: &str) -> Option<(bool, &str, &str, &str)> {
     let end = rest.find(['=', ':'])?;
     let (key, value) = (&rest[..end], &rest[end + 1..]);
     (!section.is_empty() && !key.is_empty()).then_some((permanent, section, key, value))
+}
+
+/// The settings that hold a secret, by section and key.
+const SECRET_SETTINGS: [(&str, &str); 4] = [
+    ("Admin", "Token"),
+    ("Billing", "Password"),
+    ("Directory", "Password"),
+    ("General", "ZonePassword"),
+];
+
+/// Words that mark a line as setting a secret, wherever they stand in it.
+const SECRET_WORDS: [&str; 4] = ["password", "passwd", "token", "secret"];
+
+/// Sections that hold a secret, so that a slip in the key (`Pasword`) still
+/// hides the value.
+const SECRET_SECTIONS: [&str; 3] = ["admin", "billing", "directory"];
+
+/// What `?setg` and `?seta` leave in the log: the change as typed, unless it
+/// may set a secret. Then only the name of a setting listed in
+/// [`SECRET_SETTINGS`] is written. In any other such line the secret may
+/// stand where the name should (`Password:<it>=`), so all of it is hidden.
+fn log_setting(params: &str) -> Cow<'_, str> {
+    let lower = params.to_ascii_lowercase();
+    let line = lower.trim_start();
+    let line = line.strip_prefix("-t").unwrap_or(line);
+    let section = line.split([':', '=']).next().unwrap_or("").trim();
+    if !SECRET_WORDS.iter().any(|w| lower.contains(w)) && !SECRET_SECTIONS.contains(&section) {
+        return Cow::Borrowed(params);
+    }
+    let known = parse_setting(params).and_then(|(permanent, section, key, _)| {
+        SECRET_SETTINGS
+            .iter()
+            .find(|(s, k)| s.eq_ignore_ascii_case(section) && k.eq_ignore_ascii_case(key))
+            .map(|(s, k)| format!("{}{s}:{k}=...", if permanent { "" } else { "-t " }))
+    });
+    known.map_or(Cow::Borrowed("..."), Cow::Owned)
 }
 
 fn set_generic(zone: &mut Zone, inv: &Invocation<'_>, arena: bool) {
@@ -1834,7 +1872,12 @@ impl Module for StaffCmdModule {
     fn load(&self, zone: &mut Zone, me: Owner) -> Result<(), ModuleError> {
         for &(name, f, help) in COMMANDS {
             let help = format!("Module: staffcmd\n{help}\n");
-            zone.add_command(me, name, None, Some(&help), f);
+            let log: LogParams = match name {
+                "grplogin" => log_hidden,
+                "setg" | "seta" => log_setting,
+                _ => log_as_typed,
+            };
+            zone.add_command_logged(me, name, None, Some(&help), log, f);
         }
         Ok(())
     }

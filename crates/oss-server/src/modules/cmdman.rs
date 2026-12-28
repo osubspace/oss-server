@@ -5,6 +5,8 @@
 //! player in another arena needs `rprivcmd_<name>` there. Without a capability
 //! manager every command is allowed (ASSS `CFG_ALLOW_ALL_IF_CAPMAN_IS_MISSING`).
 
+use std::borrow::Cow;
+
 use crate::arena::ArenaId;
 use crate::commands::{Invocation, Target};
 use crate::module::{Module, ModuleError};
@@ -55,6 +57,14 @@ pub fn split_command(line: &str) -> (String, &str) {
     (name, params)
 }
 
+/// As much of a name nobody registered as the log may hold. A name ends only
+/// at a space or `=`, so in a slip like `?passwd:<password>` the secret is
+/// part of it; what follows the first character no command has is left out.
+pub(super) fn loggable_name(name: &str) -> &str {
+    let end = name.find(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+    &name[..end.unwrap_or(name.len())]
+}
+
 /// ASSS `Command`: runs one command line (without the leading `?`).
 pub fn command(zone: &mut Zone, sender: PlayerId, line: &str, target: Target) {
     let Some(arena) = zone.players.get(sender).and_then(|p| p.arena) else {
@@ -96,7 +106,7 @@ pub fn command(zone: &mut Zone, sender: PlayerId, line: &str, target: Target) {
                 },
             ),
             None => {
-                tracing::debug!(target: "cmdman", pid = sender.0, cmd = %name, "unknown command");
+                tracing::debug!(target: "cmdman", pid = sender.0, cmd = loggable_name(&name), "unknown command");
             }
         }
         return;
@@ -112,10 +122,21 @@ pub fn command(zone: &mut Zone, sender: PlayerId, line: &str, target: Target) {
         arena: Some(arena),
         target,
     };
+    // Two modules may share a name. If one of them hides something, the line
+    // holds what that one allows, and if they differ it holds nothing.
+    let mut logged = Cow::Borrowed(params);
     for c in handlers {
         (c.handler)(zone, &inv);
+        let may_log = (c.log_params)(params);
+        if may_log != params && may_log != logged {
+            logged = if logged == params {
+                may_log
+            } else {
+                Cow::Borrowed("...")
+            };
+        }
     }
-    tracing::info!(target: "cmdman", pid = sender.0, cmd = %name, params, "command");
+    tracing::info!(target: "cmdman", pid = sender.0, cmd = %name, params = &*logged, "command");
 }
 
 /// The `cmdman` module. The command table lives in the zone; this module
@@ -131,6 +152,14 @@ impl Module for CmdManModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unknown_name_is_logged_up_to_what_no_name_has() {
+        assert_eq!(loggable_name("local_password"), "local_password");
+        assert_eq!(loggable_name("passwd:hunter2"), "passwd");
+        assert_eq!(loggable_name("grplogin,pw"), "grplogin");
+        assert_eq!(loggable_name(""), "");
+    }
 
     #[test]
     fn splits_like_asss() {
